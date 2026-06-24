@@ -19,6 +19,10 @@ path = "src/bin/dot-history.rs"
 name = "dot-divergence"
 path = "src/bin/dot-divergence.rs"
 
+[[bin]]
+name = "dot-trades"
+path = "src/bin/dot-trades.rs"
+
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -26,3 +30,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 futures = "0.3"
 anyhow = "1"
+# Binance Vision bulk trade dumps are .zip (DEFLATE). default-features=false keeps
+# this to the pure-Rust deflate backend — no bzip2/zstd/lzma C deps to build remotely.
+zip = { version = "2", default-features = false, features = ["deflate"] }

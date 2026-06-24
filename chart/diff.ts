@@ -41,6 +41,24 @@ if (vwapRows.length === 0) throw new Error("no data in vwap.ndjson");
 
 const exchanges = Object.keys(rows[0]).filter((k) => k !== "ts");
 
+// Median of the live venue prices: the standard manipulation-resistant oracle
+// estimator (an attacker must move >half the venues to move it).
+const median = (xs: number[]): number => {
+  const s = [...xs].sort((a, b) => a - b);
+  const n = s.length;
+  const mid = n >> 1;
+  return n % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+};
+
+// Trimmed mean: drop the single highest and lowest venue, average the rest
+// (kills one flash-crashed/pumped venue per tick). Falls back to the plain
+// mean when there are too few live venues to trim.
+const trimmedMean = (xs: number[]): number => {
+  if (xs.length < 4) return xs.reduce((s, v) => s + v, 0) / xs.length;
+  const mid = [...xs].sort((a, b) => a - b).slice(1, -1);
+  return mid.reduce((s, v) => s + v, 0) / mid.length;
+};
+
 // Latest vwap row at or before ts; -1 if none.
 const vwapTs = vwapRows.map((r) => r.ts);
 const latestVwapIdx = (ts: number) => {
@@ -57,8 +75,11 @@ const latestVwapIdx = (ts: number) => {
 const labels: string[] = [];
 const diffUsd: (number | null)[] = [];
 const diffBps: (number | null)[] = [];
+const diffBpsMedian: (number | null)[] = [];
+const diffBpsTrimmed: (number | null)[] = [];
 
 let sumAbsBps = 0, countBps = 0, maxAbsBps = 0;
+let sumAbsMed = 0, sumAbsTrim = 0;
 
 for (const r of rows) {
   labels.push(
@@ -80,7 +101,11 @@ for (const r of rows) {
   const mean = spots.length > 0 ? spots.reduce((s, v) => s + v, 0) / spots.length : null;
 
   const vi = latestVwapIdx(r.ts);
-  if (mean === null || vi < 0) { diffUsd.push(null); diffBps.push(null); continue; }
+  if (mean === null || vi < 0) {
+    diffUsd.push(null); diffBps.push(null);
+    diffBpsMedian.push(null); diffBpsTrimmed.push(null);
+    continue;
+  }
   const vr = vwapRows[vi];
   let num = 0, den = 0;
   for (const e of exchanges) {
@@ -90,18 +115,37 @@ for (const r of rows) {
     num += r[e] * s.volume;
     den += s.volume;
   }
-  if (den === 0) { diffUsd.push(null); diffBps.push(null); continue; }
+  if (den === 0) {
+    diffUsd.push(null); diffBps.push(null);
+    diffBpsMedian.push(null); diffBpsTrimmed.push(null);
+    continue;
+  }
   const vwapPrice = num / den;
+  // Each estimator measured against the same VWAP, in bps of VWAP, from the
+  // identical live-venue set — only the aggregation rule differs.
+  const toBps = (agg: number) => ((agg - vwapPrice) / vwapPrice) * 10_000;
+
   const d = mean - vwapPrice;
   diffUsd.push(d);
-  const bps = (d / vwapPrice) * 10_000;
+  const bps = toBps(mean);
   diffBps.push(bps);
   sumAbsBps += Math.abs(bps);
   if (Math.abs(bps) > maxAbsBps) maxAbsBps = Math.abs(bps);
+
+  const medBps = toBps(median(spots));
+  diffBpsMedian.push(medBps);
+  sumAbsMed += Math.abs(medBps);
+
+  const trimBps = toBps(trimmedMean(spots));
+  diffBpsTrimmed.push(trimBps);
+  sumAbsTrim += Math.abs(trimBps);
+
   countBps++;
 }
 
 const meanAbsBps = countBps > 0 ? sumAbsBps / countBps : 0;
+const meanAbsMed = countBps > 0 ? sumAbsMed / countBps : 0;
+const meanAbsTrim = countBps > 0 ? sumAbsTrim / countBps : 0;
 const fmt = (n: number) => n.toFixed(3);
 
 const usdDataset = {
@@ -126,6 +170,28 @@ const bpsDataset = {
   yAxisID: "yBps",
   spanGaps: false,
 };
+const medianBpsDataset = {
+  label: "median − vwap (bps)",
+  data: diffBpsMedian,
+  borderColor: "#3cb44b",
+  backgroundColor: "#3cb44b",
+  borderWidth: 1.5,
+  pointRadius: 0,
+  tension: 0.1,
+  yAxisID: "yBps",
+  spanGaps: false,
+};
+const trimmedBpsDataset = {
+  label: "trimmed mean − vwap (bps)",
+  data: diffBpsTrimmed,
+  borderColor: "#f58231",
+  backgroundColor: "#f58231",
+  borderWidth: 1.5,
+  pointRadius: 0,
+  tension: 0.1,
+  yAxisID: "yBps",
+  spanGaps: false,
+};
 
 const dateLabel = new Date(rows[0].ts * 1000).toLocaleDateString("en-CA", { timeZone: "UTC" });
 const dateLabelEnd = new Date(rows[rows.length - 1].ts * 1000).toLocaleDateString("en-CA", { timeZone: "UTC" });
@@ -136,7 +202,7 @@ const html = `<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Simple mean − VWAP-weighted price</title>
+<title>Spot aggregators vs VWAP-weighted price</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 <script src="https://cdn.jsdelivr.net/npm/hammerjs@2"></script>
 <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2"></script>
@@ -154,9 +220,9 @@ const html = `<!doctype html>
 </style>
 </head>
 <body>
-  <h1>Simple mean − VWAP-weighted price</h1>
-  <p class="meta">${rows.length} samples · ${exchanges.length} exchanges · ${range} · mean |diff| = ${fmt(meanAbsBps)} bps · max |diff| = ${fmt(maxAbsBps)} bps</p>
-  <p class="hint"><code>diff = mean(spot_i) − Σ(spot_i × vol_i) / Σ(vol_i)</code> · positive ⇒ unweighted mean above liquidity-weighted price · scroll = zoom · drag = pan · double-click = reset</p>
+  <h1>Spot aggregators − VWAP-weighted price</h1>
+  <p class="meta">${rows.length} samples · ${exchanges.length} exchanges · ${range} · mean |Δ| vs VWAP — <b>mean</b> ${fmt(meanAbsBps)} bps · <b>median</b> ${fmt(meanAbsMed)} bps · <b>trimmed</b> ${fmt(meanAbsTrim)} bps</p>
+  <p class="hint"><code>Δ = aggregator(spot_i) − Σ(spot_i × vol_i) / Σ(vol_i)</code>, in bps of VWAP · <b>mean</b> = simple average · <b>median</b> = middle venue · <b>trimmed</b> = mean after dropping the highest &amp; lowest venue · negative ⇒ aggregator below liquidity-weighted price · scroll = zoom · drag = pan · double-click = reset</p>
   <p class="hint"><b>bps</b> = basis points = 1/100th of a percent of the VWAP-weighted price (100 bps = 1% = 0.01×price; 1 bps = 0.01%). Hover a point to see the percent equivalent.</p>
   <div class="chart-head">
     <button onclick="diffChart.resetZoom()">Reset zoom</button>
@@ -166,10 +232,12 @@ const html = `<!doctype html>
 const labels = ${JSON.stringify(labels)};
 const usdDataset = ${JSON.stringify(usdDataset)};
 const bpsDataset = ${JSON.stringify(bpsDataset)};
+const medianBpsDataset = ${JSON.stringify(medianBpsDataset)};
+const trimmedBpsDataset = ${JSON.stringify(trimmedBpsDataset)};
 
 const diffChart = new Chart(document.getElementById("diff"), {
   type: "line",
-  data: { labels, datasets: [usdDataset, bpsDataset] },
+  data: { labels, datasets: [usdDataset, bpsDataset, medianBpsDataset, trimmedBpsDataset] },
   options: {
     responsive: true,
     maintainAspectRatio: false,
@@ -208,5 +276,5 @@ document.getElementById("diff").addEventListener("dblclick", () => diffChart.res
 
 writeFileSync(outputPath, html);
 console.log(
-  `Wrote ${outputPath} (${rows.length} samples, mean |diff| = ${fmt(meanAbsBps)} bps, max |diff| = ${fmt(maxAbsBps)} bps)`,
+  `Wrote ${outputPath} (${rows.length} samples · mean |Δ| vs VWAP — mean ${fmt(meanAbsBps)} bps, median ${fmt(meanAbsMed)} bps, trimmed ${fmt(meanAbsTrim)} bps)`,
 );
