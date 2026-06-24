@@ -1,5 +1,5 @@
 target/
 *.ndjson
-chart.html
+chart/*.html
 *.service
 .DS_Store
